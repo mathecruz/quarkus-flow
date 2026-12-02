@@ -40,6 +40,15 @@ public class WiremockOllamaUtils {
                         .withBody(ollamaResponse("You do not have messages!"))));
     }
 
+    public static void stubShopAcknowledger(WireMockServer wireMock) {
+        wireMock.stubFor(post(urlEqualTo("/api/chat"))
+                .withRequestBody(containing("acknowledge shop events"))
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "application/json")
+                        .withBody(ollamaResponse("Acknowledged."))));
+    }
+
     public static void stubConferenceReviewerImprover(WireMockServer wireMock) {
         wireMock.stubFor(post(urlEqualTo("/api/chat"))
                 .withRequestBody(containing("improve and refine"))
