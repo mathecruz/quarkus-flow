@@ -104,8 +104,8 @@ This ensures that LangChain4j remains the ultimate authority on how the prompt i
 When you annotate an agentic method with `@ScheduleOn`, Quarkus Flow generates a xref:schedule-agentic-workflows.adoc[schedulable workflow] at build time:
 
 * **Workflow behavior**: The generated workflow acts as a bridge between the scheduler/event system and your agentic planner. When triggered, it:
-1. Receives the trigger (CloudEvent, cron tick, or every tick)
-2. Extracts and deserializes the input (for `event` triggers)
+1. Receives the trigger (one or more CloudEvents, cron tick, or every tick)
+2. Extracts and deserializes the input (for `event` and `on` triggers)
 3. Invokes your agentic method with the appropriate parameters
 4. Returns the result
 

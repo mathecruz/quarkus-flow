@@ -10,7 +10,7 @@ import java.lang.annotation.Target;
  * {@link dev.langchain4j.agentic.declarative.SequenceAgent}, {@link dev.langchain4j.agentic.declarative.ParallelAgent},
  * {@link dev.langchain4j.agentic.declarative.LoopAgent}, or {@link dev.langchain4j.agentic.declarative.ConditionalAgent}.
  * <p>
- * Exactly one strategy (event, cron or every) must be configured. Setting none, or more than one,
+ * Exactly one strategy (event, on, cron or every) must be configured. Setting none, or more than one,
  * fails the build.
  */
 @Retention(RetentionPolicy.RUNTIME)
@@ -19,8 +19,15 @@ public @interface ScheduleOn {
 
     /**
      * One CloudEvent type filter that trigger this workflow.
+     * <p>
+     * Shorthand for {@code on = @EventConsumptionStrategy(one = @EventFilter(with = @EventProperties(type = "...")))}.
      */
     String event() default "";
+
+    /**
+     * The events that trigger this workflow, mirroring the Serverless Workflow {@code schedule.on} definition.
+     */
+    EventConsumptionStrategy on() default @EventConsumptionStrategy;
 
     /**
      * A cron expression that triggers this workflow on a time schedule.

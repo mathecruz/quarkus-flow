@@ -243,7 +243,8 @@ public class FlowLangChain4jProcessor {
     /**
      * Builds a Schedule from the @ScheduleOn annotation on an agent method.
      * <p>
-     * Validates that exactly one schedule strategy (event, cron, or every) is configured.
+     * Validates that exactly one schedule strategy (event, on, cron, or every) is configured.
+     * The event strategies (event and on) are mapped to the Serverless Workflow {@code schedule.on} JSON.
      * For cron and every strategies, validates that the method is parameterless.
      *
      * @param method the agent method with @ScheduleOn annotation
@@ -253,7 +254,7 @@ public class FlowLangChain4jProcessor {
     static Schedule buildSchedule(MethodInfo method) {
         AnnotationInstance scheduleOn = method.annotation(ScheduleOn.class);
         Schedule schedule = new Schedule(
-                getValue(scheduleOn, "cron"), getValue(scheduleOn, "event"), getValue(scheduleOn, "every"));
+                getValue(scheduleOn, "cron"), ScheduleOnMapper.toJson(method, scheduleOn), getValue(scheduleOn, "every"));
 
         if ((schedule.scheduleType() == ScheduleType.CRON ||
                 schedule.scheduleType() == ScheduleType.EVERY)

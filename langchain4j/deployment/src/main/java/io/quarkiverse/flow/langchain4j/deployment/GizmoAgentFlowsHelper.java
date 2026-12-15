@@ -21,7 +21,6 @@ import org.jboss.jandex.Type;
 
 import cloud.openworkflow.sdk.impl.WorkflowDefinitionId;
 import io.cloudevents.CloudEvent;
-import io.cloudevents.CloudEventData;
 import io.quarkiverse.flow.internal.WorkflowNameUtils;
 import io.quarkiverse.flow.langchain4j.schedule.Schedule;
 import io.quarkiverse.flow.langchain4j.schedule.ScheduleType;
@@ -397,11 +396,11 @@ final class GizmoAgentFlowsHelper {
 
     static void generateSchedulableConsumeMethod(FlowAgenticWorkflowBuildItem workflow, ClassCreator classCreator,
             FieldDescriptor agentFieldDescriptor) {
-        // Object consume(CloudEvent ce):
-        //   - Parse CloudEvent data (if parameters exist)
+        // Object consume(CloudEvent[] events):
+        //   - Read the events data (if parameters exist), merged by AbstractSchedulableFlow#payload for the all strategy
         //   - Call agent method with parsed parameters
         //   - AbstractSchedulableFlow will handle @MemoryId parameter detection and workflow instance ID injection
-        try (MethodCreator consume = classCreator.getMethodCreator("consume", Object.class, CloudEvent.class)
+        try (MethodCreator consume = classCreator.getMethodCreator("consume", Object.class, CloudEvent[].class)
                 .setModifiers(Modifier.PUBLIC)) {
 
             ResultHandle agentInstance = consume.readInstanceField(agentFieldDescriptor, consume.getThis());
@@ -424,15 +423,11 @@ final class GizmoAgentFlowsHelper {
                                 ObjectMapper.class),
                         consume.getThis());
 
-                // JsonNode root = objectMapper.readTree(ce.getData().toBytes());
-                ResultHandle ceParam = consume.getMethodParam(0);
-                ResultHandle data = consume.invokeInterfaceMethod(
-                        MethodDescriptor.ofMethod(CloudEvent.class, "getData", CloudEventData.class), ceParam);
-                ResultHandle bytes = consume.invokeInterfaceMethod(
-                        MethodDescriptor.ofMethod(CloudEventData.class, "toBytes", byte[].class), data);
+                // JsonNode root = this.payload(events);
                 ResultHandle root = consume.invokeVirtualMethod(
-                        MethodDescriptor.ofMethod(ObjectMapper.class, "readTree", JsonNode.class, byte[].class),
-                        objectMapper, bytes);
+                        MethodDescriptor.ofMethod(AbstractSchedulableFlow.class, "payload", JsonNode.class,
+                                CloudEvent[].class),
+                        consume.getThis(), consume.getMethodParam(0));
 
                 boolean singleParam = paramCount == 1;
                 ResultHandle[] args = new ResultHandle[paramCount];
@@ -479,12 +474,7 @@ final class GizmoAgentFlowsHelper {
         }
 
         try (MethodCreator v = classCreator.getMethodCreator("value", String.class).setModifiers(Modifier.PUBLIC)) {
-            String value = switch (schedule.scheduleType()) {
-                case EVENT -> schedule.event();
-                case CRON -> schedule.cron();
-                case EVERY -> schedule.every();
-            };
-            v.returnValue(v.load(value));
+            v.returnValue(v.load(schedule.value()));
         }
     }
 
