@@ -21,6 +21,7 @@ This guide shows how to:
 * Send the event that triggers the workflow, from MicroProfile Reactive Messaging connector or from `EventPublisher`.
 * Trigger it on a recurring CRON schedule.
 * Trigger it periodically with a fixed every.
+* Trigger it from one of several events, or only after several events, and filter events by source, subject or data.
 * Understand why only one trigger can be configured per method.
 
 == Prerequisites
@@ -31,7 +32,7 @@ This guide shows how to:
 
 == The `@ScheduleOn` annotation
 
-`@ScheduleOn` is placed on the agentic method and exposes three mutually exclusive trigger strategies:
+`@ScheduleOn` is placed on the agentic method and exposes four mutually exclusive trigger strategies:
 
 [cols="1,2,2",options="header"]
 |===
@@ -40,6 +41,11 @@ This guide shows how to:
 | `event`
 | CloudEvent type (`String`)
 | an event of the given type is received.
+
+| `on`
+| `@EventConsumptionStrategy`
+| one event, any of several events, or all of several events matching the declared filters are received.
+See <<advanced-event-triggers>>.
 
 | `cron`
 | Unix cron expression (`String`)
@@ -52,14 +58,14 @@ This guide shows how to:
 
 [IMPORTANT]
 ====
-You must configure **exactly one** strategy per method. If none of `event`, `cron`, or `every` is
+You must configure **exactly one** strategy per method. If none of `event`, `on`, `cron`, or `every` is
 set, or if more than one is set, the build fails fast with a clear error message.
 ====
 
 [[input-handling]]
-Only the `event` strategy can pass input to the workflow:
+Only the event strategies (`event` and `on`) can pass input to the workflow:
 
-* `event` — the CloudEvent payload becomes the workflow input, so the agentic method takes the
+* `event` and `on` — the CloudEvent payload becomes the workflow input, so the agentic method takes the
 event data as a parameter.
 * `cron` and `every` — these triggers fire on a timer and carry **no payload**, so they cannot
 provide any input. The agentic method must be **parameterless**.
@@ -67,7 +73,7 @@ provide any input. The agentic method must be **parameterless**.
 [IMPORTANT]
 ====
 Because cron and every triggers have no payload, annotating a method that declares parameters with a
-`cron` or `every` strategy fails the build. Use `event` whenever the workflow needs input.
+`cron` or `every` strategy fails the build. Use `event` or `on` whenever the workflow needs input.
 ====
 
 == 1. Trigger from a CloudEvent
@@ -217,6 +223,178 @@ for example `PT5M` (every 5 minutes) or `PT1H` (every hour).
 @SequenceAgent(outputKey = "digest", subAgents = { MessageSummaryAgent.class })
 String hourlyDigest();
 ----
+
+[[advanced-event-triggers]]
+== 4. Advanced event triggers
+
+`event` covers the most common case: one event of one type. Use `on` when the trigger needs more, for example
+any of several event types, several events before the workflow starts, or a filter on the event source or data.
+
+`on` mirrors the Open Workflow https://github.com/open-workflow-specification/specification/blob/main/dsl-reference.md#schedule[`schedule.on`]
+definition: an `@EventConsumptionStrategy` made of one or more `@EventFilter`, each matching the event attributes
+declared in `@EventProperties`.
+
+[source,java]
+----
+@ScheduleOn(event = "proposal.submitted")
+----
+
+is a shorthand for:
+
+[source,java]
+----
+@ScheduleOn(on = @EventConsumptionStrategy(
+        one = @EventFilter(with = @EventProperties(type = "proposal.submitted"))))
+----
+
+=== Choose a consumption strategy
+
+Set exactly one of `one`, `any`, or `all` in `@EventConsumptionStrategy`:
+
+[cols="1,3",options="header"]
+|===
+| Strategy | Starts a workflow instance when...
+
+| `one`
+| an event matching the filter is received. Accepts exactly one `@EventFilter`.
+
+| `any`
+| an event matching any of the filters is received. Each matching event starts its own instance.
+
+| `all`
+| an event matching each of the filters has been received. The instance starts once, with all the matched events.
+|===
+
+==== `one`: one filtered event
+
+Starts the workflow only for orders whose total is greater than 100:
+
+[source,java]
+----
+@ScheduleOn(on = @EventConsumptionStrategy(
+        one = @EventFilter(with = @EventProperties(
+                type = "com.example.shop.order.placed",
+                data = "${ .total > 100 }"))))
+@SequenceAgent(subAgents = { ShopAcknowledger.class })
+String bigOrder(@V("order") Order order);
+----
+
+==== `any`: one of several events
+
+Starts the workflow for every cancelled or refunded order:
+
+[source,java]
+----
+@ScheduleOn(on = @EventConsumptionStrategy(any = {
+        @EventFilter(with = @EventProperties(type = "com.example.shop.order.cancelled")),
+        @EventFilter(with = @EventProperties(type = "com.example.shop.order.refunded"))
+}))
+@SequenceAgent(subAgents = { ShopAcknowledger.class })
+String closedOrder(@V("order") Order order);
+----
+
+==== `all`: several events before starting
+
+Starts the workflow only after both the payment is confirmed and the parcel is packed:
+
+[source,java]
+----
+@ScheduleOn(on = @EventConsumptionStrategy(all = {
+        @EventFilter(with = @EventProperties(type = "com.example.shop.payment.confirmed")),
+        @EventFilter(with = @EventProperties(type = "com.example.shop.parcel.packed"))
+}))
+@SequenceAgent(subAgents = { ShopAcknowledger.class })
+String ship(@V("orderId") String orderId, @V("warehouse") String warehouse);
+----
+
+With these two events:
+
+[source,json]
+----
+{ "orderId": "o-3", "amount": 99 }
+----
+
+[source,json]
+----
+{ "warehouse": "lisbon" }
+----
+
+the workflow runs once, with `orderId = "o-3"` and `warehouse = "lisbon"`. See <<all-payload-mapping>>.
+
+[[all-payload-mapping]]
+==== How `all` maps the events to method parameters
+
+With `all`, the data of the matched events are merged into a single JSON object, in the order the filters are declared,
+and then mapped to the method parameters with the same rules as a single event (see <<payload-mapping>>):
+
+* The data of every matched event must be a JSON object.
+* A top-level field must appear in the data of one event only. If two events carry the same field, the execution fails,
+since it is not possible to decide which value to use.
+
+[NOTE]
+====
+The events received so far for an `all` trigger are stored by the JPA and Redis persistence modules. Without a
+persistence module, or with another one, they are kept in memory and are lost when the application restarts.
+====
+
+=== Filter events
+
+Each `@EventFilter` matches the CloudEvent attributes declared in its `@EventProperties`. Attributes left empty are not
+checked, and an event must match all the declared ones.
+
+[cols="1,2",options="header"]
+|===
+| Attribute | Matches
+
+| `type`
+| the event type.
+
+| `source`
+| a literal URI, or a runtime expression evaluated against the event source.
+
+| `subject`
+| the event subject.
+
+| `id`
+| the event id.
+
+| `time`
+| a literal ISO 8601 date-time, or a runtime expression evaluated against the event time.
+
+| `datacontenttype`
+| the event data content type.
+
+| `dataschema`
+| a literal URI, or a runtime expression evaluated against the event data schema.
+
+| `data`
+| a runtime expression evaluated against the event data. The event matches when it evaluates to `true`.
+|===
+
+A value wrapped in `${ }` is a runtime expression. Any other value is a literal and must be equal to the attribute.
+For example, a literal `source` matches a single source, while an expression matches several:
+
+[source,java]
+----
+// only events from this source
+@EventProperties(type = "com.example.shop.review.posted", source = "https://shop.example/reviews")
+
+// events from any source starting with https://partner.
+@EventProperties(type = "com.example.shop.sale.completed", source = "${ startswith(\"https://partner.\") }")
+----
+
+[IMPORTANT]
+====
+* **Expressions only see the attribute.** In a filter expression, `.` is the value of the attribute being filtered
+(the source, the time, the data, ...). `$workflow`, `$context`, `$secret`, and the workflow input are not available,
+since no workflow instance exists yet when the event is matched.
+* **Invalid filters fail the build**, for example a `data` value that is not a `${ }` expression, or a literal `time`
+that is not a valid date-time.
+====
+
+=== Not supported yet
+
+Correlation (`correlate`), CloudEvent extension attributes, and filters without `type` are not supported yet.
 
 == Next steps
 
