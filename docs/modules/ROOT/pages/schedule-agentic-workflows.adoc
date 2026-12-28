@@ -324,8 +324,8 @@ the workflow runs once, with `orderId = "o-3"` and `warehouse = "lisbon"`. See <
 [[all-payload-mapping]]
 ==== How `all` maps the events to method parameters
 
-With `all`, the data of the matched events are merged into a single JSON object, in the order the filters are declared,
-and then mapped to the method parameters with the same rules as a single event (see <<payload-mapping>>):
+With `all`, the data of the matched events are merged into a single JSON object, in no guaranteed order, and then mapped
+to the method parameters with the same rules as a single event (see <<payload-mapping>>):
 
 * The data of every matched event must be a JSON object.
 * A top-level field must appear in the data of one event only. If two events carry the same field, the execution fails,
@@ -392,9 +392,13 @@ since no workflow instance exists yet when the event is matched.
 that is not a valid date-time.
 ====
 
-=== Not supported yet
+=== Limitations
 
-Correlation (`correlate`), CloudEvent extension attributes, and filters without `type` are not supported yet.
+The following are not supported yet:
+
+* Correlation (`correlate`, with `from` and `expect`), including grouping the events of `all` by a shared value.
+* CloudEvent extension attributes.
+* Filters without `type`.
 
 == Next steps
 

@@ -60,9 +60,9 @@ public abstract class AbstractSchedulableFlow extends Flow {
     /**
      * Returns the data of the consumed events as a single JSON node used to bind the agent method parameters.
      * <p>
-     * A single event yields its data. Several events (the {@code all} strategy) yield their data objects merged in
-     * filter declaration order; a top-level field present in more than one event fails the execution, since it is
-     * not possible to decide which value to bind.
+     * A single event yields its data. Several events (the {@code all} strategy) yield their data objects merged into
+     * one. The events arrive in no guaranteed order, so a top-level field present in more than one event fails the
+     * execution, since it is not possible to decide which value to bind.
      */
     public JsonNode payload(CloudEvent[] events) {
         if (events.length == 1) {

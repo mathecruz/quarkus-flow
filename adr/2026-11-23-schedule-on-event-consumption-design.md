@@ -21,21 +21,22 @@ The issue asks `@ScheduleOn` to expose that model.
 
 Checked against the SDK sources.
 The findings were made on SDK 7.35.4; quarkus-flow has since moved to Open Workflow SDK 8.0.0-CR3 (`cloud.openworkflow.sdk`), which fixes finding 1 below and none of the others.
+SDK 8.0.0-CR4 (published 2026-12-18) also fixes extension attributes and filters without `type`, but quarkus-flow does not use it yet: see *SDK 8.0.0-CR4* below.
 A schedule trigger is registered by `ScheduledEventConsumer` via `EventConsumer.register(builder, consumer)`, i.e. with **`workflow = null` and `task = null`**, because no instance exists yet.
 
 | Capability | Fluent DSL | Engine at schedule time | Notes |
 |---|---|---|---|
 | `one` | yes | **works** | current behavior |
 | `any` (with filters) | yes | **works** | each matching event starts an instance |
-| `any` (no filters = any event) | yes | **broken** ([sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889)) | registered like a filter without `type` (next row) |
-| filter without `type` | yes | **broken** ([sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889)) | other attributes ignored, one such listener per application, endless loop with lifecycle events. See *Filters without `type`* below |
+| `any` (no filters = any event) | yes | **broken**, endless loop with lifecycle events still in 8.0.0-CR4 ([sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889)) | registered like a filter without `type` (next row) |
+| filter without `type` | yes | **broken in 8.0.0-CR3**, **fixed in 8.0.0-CR4** ([sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889)) | other attributes ignored, one such listener per application, endless loop with lifecycle events. See *Filters without `type`* below |
 | `all` | yes | **works** | events aggregated by one `AllStrategyCorrelationInfo` per definition (SDK 8.0.0-CR1+); instance input is a *collection* of N event models. See the `all` findings below for input shape, event order and pairing |
 | filter `type`, `subject`, `id`, `datacontenttype` | yes | **works** | literal equality |
 | filter `source` literal URI | yes | **works** | |
 | filter `source` runtime expression | yes | **works** | jq scope is null-safe: `.` is the source string, but `$workflow`, `$context`, `$secret`, `$input` are **not** available |
 | filter `data` runtime expression | yes | **works** | same scope limitation (`.` = event data) |
-| extension attributes | via `additionalProperties` | **broken in 8.0.0-CR3** (also in `listen`), **fixed on SDK `main`** | the attributes map is evaluated as an object expression and converted to `Boolean`, which throws; never compared with the event extensions. Fixed by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916) (merged 2026-12-16), not released yet. See *Not exposed* below |
-| `correlate` (`from` / `expect`) | yes | **broken**, and **not meaningful** at schedule time | `CorrelationPredicate` dereferences `workflow.definition()` / `workflow.instance()` / `task` → NPE with a null workflow (still on 8.0.0-CR3). Correlation compares events against an instance, and none exists yet. [sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922) asks the SDK to reject it. See *Not exposed* below |
+| extension attributes | via `additionalProperties` | **broken in 8.0.0-CR3** (also in `listen`), **fixed in 8.0.0-CR4** | the attributes map is evaluated as an object expression and converted to `Boolean`, which throws; never compared with the event extensions. Fixed by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916) (merged 2026-12-16). See *Not exposed* below |
+| `correlate` (`from` / `expect`) | yes | **broken**, and **not meaningful** at schedule time | `CorrelationPredicate` dereferences `workflow.definition()` / `workflow.instance()` / `task` → NPE with a null workflow (up to 8.0.0-CR3). 8.0.0-CR4 no longer throws, but does not correlate either. Correlation compares events against an instance, and none exists yet. See *Not exposed* below |
 | `all` + grouping by event values | n/a | **not in the spec** | `InMemoryAllStrategyCorrelationInfo` pairs the *first* pending event of each filter. Grouping the events of an `all` by a value they share (e.g. the same order id) is event-to-event matching, not the spec's correlation |
 
 Additional engine findings for `all`, even without correlation:
@@ -47,11 +48,30 @@ Additional engine findings for `all`, even without correlation:
    A generated `consume(CloudEvent)` that binds a single event cannot bind it (handled by the binding rule in section 4).
 3. **Event order not guaranteed.** `InMemoryAllStrategyCorrelationInfo#correlate` collects the matched events in a `HashMap` keyed by filter, and `ScheduledEventConsumer#start(Map)` builds the input from its `values()`.
    So the events in the input do not follow the filter declaration order.
-4. **First-in, first-out pairing.** Pending events are kept per filter, and each instance takes the oldest pending event of every filter.
+4. **Pairing ignores the event data.** Pending events are kept per filter, and each instance takes one pending event of every filter: the oldest one with the default in-memory factory, in no guaranteed order with JPA (query without `order by`) and Redis (keys read with `SCAN`).
    Events that belong together in business terms (e.g. the same order id) are not grouped (see the `all` + grouping row above).
 5. **Pending events are in memory.** With the default factory, events waiting for the rest of their group are lost on restart. The persistence modules provide their own `AllStrategyCorrelationInfo` (see *Open questions*).
 
 These findings were confirmed by running them (see *Verification*).
+
+#### SDK 8.0.0-CR4
+
+quarkus-flow does not compile with 8.0.0-CR4 yet (jq API change in `PrioritizedJQExpressionFactory`); the upgrade is in progress in [#1262](https://github.com/quarkiverse/quarkus-flow/pull/1262).
+#630 waits for that upgrade.
+Checked on 2026-12-28 by running `schedule.on` definitions with the plain SDK 8.0.0-CR4:
+
+| Scenario | Result on 8.0.0-CR4 |
+|---|---|
+| Extension attribute equal / different / absent | matches / skipped / skipped, as expected |
+| Filter without `type`, only `source` or only `data`, event not matching | skipped, as expected |
+| Two definitions without `type` (sources A and B), event from A | A = 1, B = 0, as expected |
+| Lifecycle events enabled, only `source: https://shop.example`, one event | 1 instance, as expected |
+| Lifecycle events enabled, `any: []`, one event | **endless loop** (1762 instances in 1 s): the lifecycle events of the instances match too |
+| `correlate` with `from` only | the value is compared with itself: every event with a non-null value starts an instance |
+| `all` with `from` only, events with order ids 42 and 43 | **one instance with both events**: they are not grouped |
+| `correlate` with `expect: "42"` (constant), event with `"42"` | **0 instances**: the constant is evaluated as a jq expression. `expect: ${ "42" }` works |
+| `correlate` with `expect: ${ .data.orderId }` | evaluated against the event itself: always matches |
+| `correlate` with `expect: ${ $context.orderId }` | 0 instances, "Variable $context is not defined" logged as an error |
 
 ## Decision
 
@@ -82,7 +102,7 @@ Result fulfil(@V("order") Order order, @V("payment") Payment payment);
 | `schedule.on` | `@ScheduleOn(on = ...)` | |
 | `eventConsumptionStrategy` (`one` / `all` / `any`) | `@EventConsumptionStrategy(one, all, any)` | No enum: the strategy is whichever member is set; exactly one must be set |
 | `one: eventFilter` | `one = @EventFilter(...)` | Array, validated to size 1 (annotation members cannot be optional single annotations) |
-| `any: []` (any event) | not exposed | Same limitation as filters without `type` (section 2) |
+| `any: []` (any event) | not exposed | Endless loop with lifecycle events, still on SDK 8.0.0-CR4 (section 2) |
 | `eventFilter.with` | `with = @EventProperties(...)` | |
 | `eventProperties`: `id`, `source`, `type`, `time`, `subject`, `datacontenttype`, `dataschema`, `data` | same names, same lowercase spelling | A filter without `type` is rejected at build time (section 2); `source`, `dataschema`, `time` accept a literal or a `${ }` expression; `data` is an expression |
 | additional properties (CloudEvent extensions) | not exposed | See section 2 |
@@ -117,8 +137,8 @@ They are left out for different reasons, and they unblock differently:
 |---|---|---|
 | Spec | **Not meaningful** for `schedule.on`. The schema allows it (same `eventFilter`), but correlation compares events against an instance: `expect` is evaluated against the instance data, and without `expect` "the first extracted value will be used as the correlation's expectation", stored in the instance. `schedule.on` only decides *when* an instance is created ([spec#971](https://github.com/open-workflow-specification/specification/issues/971), [spec#972](https://github.com/open-workflow-specification/specification/issues/972)). Case by case: a constant `expect` is just a filter (`data: ${ .orderId == "42" }`); an `expect` expression has nothing to reference (at most `$workflow.definition`, [sdk-java#1920](https://github.com/open-workflow-specification/sdk-java/issues/1920), again a filter); `from` alone with `one` / `any` has no later event to compare, since each event starts its own instance; with `all`, the values would come from the events themselves, which is event-to-event grouping and would need its own spec proposal | **Clear**: "Additional properties can be supplied, see the CloudEvents specification", i.e. extension context attributes compared with the given value |
 | SDK 7.35.4 | **Broken at schedule time**: `ScheduledEventConsumer` registers with `workflow = null`, `task = null`, and `AbstractTypeConsumer`/`CorrelationPredicate` dereference both: every matching event throws NPE on consumption and no instance starts (with `from` or `from` + `expect`); with `from` only, closing the application also throws NPE, logged as a warning by `safeClose`. `InMemoryAllStrategyCorrelationInfo` pairs the first pending event of each filter, ignoring correlation values | **Broken everywhere** (`listen` too): `DefaultCloudEventPredicate` evaluates the attributes map as an object expression and converts the result to `Boolean`, which throws `IllegalArgumentException: Cannot deserialize value of type java.lang.Boolean from Object value`; the event is never matched. Reproduced on 2026-12-01 with a plain `listen` task |
-| Unblocked by | **Not planned.** The SDK should reject `correlate` in `schedule.on` at validation time instead of throwing NPE: [sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922). Which expression arguments exist in `schedule.on` is discussed in [spec#1227](https://github.com/open-workflow-specification/specification/issues/1227) (on hold) | An SDK bug fix ([sdk-java#1888](https://github.com/open-workflow-specification/sdk-java/issues/1888); no spec change needed). **Fixed** by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916), merged on SDK `main` on 2026-12-16 and not in 8.0.0-CR3: waiting for the next SDK release |
-| Adding it to quarkus-flow | **Not planned**: no `@Correlation` annotation. If the spec ever adds grouping for `all`, it would be a new member designed from that proposal | `@Extension(name, value)` as `@EventProperties(extensions = ...)`, the only name the spec does not provide. ITs for literal match and mismatch |
+| Unblocked by | **Not supported for now**: it needs defined semantics in the spec first. [sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922) asked the SDK to reject `correlate` in `schedule.on` at validation time. It was closed with [sdk-java#1917](https://github.com/open-workflow-specification/sdk-java/pull/1917), which removes the NPE but does not reject it (see *SDK 8.0.0-CR4*). Which expression arguments exist in `schedule.on` is discussed in [spec#1227](https://github.com/open-workflow-specification/specification/issues/1227) (on hold) | An SDK bug fix ([sdk-java#1888](https://github.com/open-workflow-specification/sdk-java/issues/1888); no spec change needed). **Fixed** by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916) and released in 8.0.0-CR4: waiting for quarkus-flow to use it |
+| Adding it to quarkus-flow | **Not supported for now**: no `@Correlation` annotation. If the spec ever adds grouping for `all`, it would be a new member designed from that proposal | `@Extension(name, value)` as `@EventProperties(extensions = ...)`, the only name the spec does not provide. ITs for literal match and mismatch |
 
 #### Filters without `type`
 
@@ -139,8 +159,9 @@ Causes:
 - `registerToAll` keeps a single consumer per application (`AtomicReference#set`), both in the SDK `InMemoryEvents` and in quarkus-flow's `FlowMessagingConsumer`, so the last registered filter wins.
 - Since the filter matches every event, it also matches the lifecycle events of the instances it starts, so the workflow triggers itself endlessly.
 
-Unblocked by an SDK bug fix ([sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889)).
-Then the build-time check is removed, and `FlowMessagingConsumer#registerToAll` must support several consumers too.
+Fixed by [sdk-java#1917](https://github.com/open-workflow-specification/sdk-java/pull/1917) in SDK 8.0.0-CR4: the attributes are evaluated, and the SDK registers one consumer that dispatches to every filter without `type`, so `FlowMessagingConsumer` does not need to change.
+Once quarkus-flow uses it, the build-time check can be removed.
+`any` without filters stays unsupported: it still matches the lifecycle events of the instances it starts.
 
 ### 3. Transport build time → runtime: serialized spec `ListenTo` (JSON)
 
@@ -157,7 +178,7 @@ The `ScheduleType` / `value()` pair stays for `cron` / `every`.
 
 **Future work:** a method parameter of type `List<CloudEvent>` (or `CloudEvent`) receiving the raw event(s) unmodified — an escape hatch for payloads that do not merge cleanly, and a way to read event attributes (`source`, `subject`, extensions, ...).
 Not implemented in #630: such a parameter is converted from the event data like any other parameter, so the execution fails at runtime (`CloudEvent`: the data is read as a CloudEvent envelope, "Missing mandatory specversion attribute"; `List<CloudEvent>`: the merged data object cannot be converted to a list).
-Tracked as a follow-up issue (quarkus-flow issue: TBD), together with the missing tests for the `all` merge (same top-level field in two events, data that is not a JSON object).
+Tracked as a follow-up issue (quarkus-flow issue: TBD).
 Adding it later is non-breaking.
 
 `cron` / `every` keep the "must be parameterless" rule.
@@ -171,10 +192,10 @@ Adding it later is non-breaking.
   A temporary per-definition aggregator was needed on SDK 7.35.4 and was dropped when quarkus-flow moved to SDK 8.0.0-CR3.
 
 **Later, each independent of the other (see section 2):**
-- Extension attributes: the SDK fix is merged ([sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916)); once it is released, bump the SDK and add `@Extension`.
-- Filters without `type`: after the SDK bug fix, remove the build-time check and let `FlowMessagingConsumer` hold several "all events" consumers.
+- Extension attributes: after the upgrade to SDK 8.0.0-CR4, add `@Extension`.
+- Filters without `type`: after the upgrade to SDK 8.0.0-CR4, remove the build-time check.
 
-**Not planned:** correlation, since it has no meaning without an instance (section 2).
+**Not supported for now:** correlation, since it has no meaning without an instance (section 2).
 
 ## Alternatives considered
 
@@ -210,7 +231,7 @@ The string-reference option is a reasonable *future* escape hatch for `until` an
 
 | Option | Pros | Cons |
 |---|---|---|
-| **Drop correlation: not meaningful in `schedule.on` (chosen, 2026-12-16)** | Matches what correlation means in the spec (event against instance); no semantics invented; smallest scope; the SDK is asked to reject it ([sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922)) | The #630 correlation acceptance criterion is closed as not applicable; grouping the events of an `all` by a shared value stays unsupported |
+| **Leave correlation out for now: not meaningful in `schedule.on` (chosen, 2026-12-16)** | Matches what correlation means in the spec (event against instance); no semantics invented; smallest scope | The #630 correlation acceptance criterion is not met by #630; grouping the events of an `all` by a shared value stays unsupported |
 | Wait for the spec, then the SDK (previous choice) | Semantics decided where they belong; benefits YAML/DSL users too | Waits for an answer to a question that has none: without an instance there is nothing to correlate against |
 | Implement in quarkus-flow: strip `correlate` from filters given to the engine and correlate in a custom `AllStrategyCorrelationInfo` | Ships in one go | Invents semantics the spec does not define; diverges from YAML-defined workflows; must be re-done for JPA/Redis factories |
 
@@ -230,26 +251,28 @@ The engine findings above were checked by running them, not only by reading the 
 |---|---|---|
 | `any` starts one instance per matching event; `data` expression, `source` literal and `source` expression filters match and skip as expected | ITs in `langchain4j/integration-tests` | Confirmed |
 | Two `schedule.on(all(...))` workflows in one app without persistence clobber each other (shared singleton) | IT `two_all_triggers_in_the_same_application_do_not_interfere`, first against a per-definition aggregator, now against the SDK 8.0.0-CR3 default | Reported as [sdk-java#1868](https://github.com/open-workflow-specification/sdk-java/issues/1868), fixed in 8.x by [sdk-java#1872](https://github.com/open-workflow-specification/sdk-java/pull/1872) |
-| `correlate` in `schedule.on` throws NPE and drops events | SDK reproducer on 7.35.4.Final, 8.0.0-CR1, 8.0.0-CR3 and `main` | [sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922): reject it at validation time (section 2) |
-| Extension attributes in a filter throw and never match, in `listen` too | SDK reproducer on 7.35.4.Final, 8.0.0-CR1 and `main` (before the fix) | [sdk-java#1888](https://github.com/open-workflow-specification/sdk-java/issues/1888), fixed on `main` by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916), not released yet |
-| A filter without `type` ignores its other attributes | SDK reproducer on 7.35.4.Final, 8.0.0-CR1 and `main` | [sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889) |
+| `correlate` in `schedule.on` throws NPE and drops events | SDK reproducer on 7.35.4.Final, 8.0.0-CR1, 8.0.0-CR3 and `main` | [sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922), closed by [sdk-java#1917](https://github.com/open-workflow-specification/sdk-java/pull/1917): no NPE in 8.0.0-CR4, but still no correlation |
+| Extension attributes in a filter throw and never match, in `listen` too | SDK reproducer on 7.35.4.Final, 8.0.0-CR1 and `main` (before the fix) | [sdk-java#1888](https://github.com/open-workflow-specification/sdk-java/issues/1888), fixed in 8.0.0-CR4 by [sdk-java#1916](https://github.com/open-workflow-specification/sdk-java/pull/1916) |
+| A filter without `type` ignores its other attributes | SDK reproducer on 7.35.4.Final, 8.0.0-CR1 and `main` (before the fix) | [sdk-java#1889](https://github.com/open-workflow-specification/sdk-java/issues/1889), fixed in 8.0.0-CR4 by [sdk-java#1917](https://github.com/open-workflow-specification/sdk-java/pull/1917) |
+| Behavior of `correlate`, extension attributes and filters without `type` on 8.0.0-CR4 | SDK reproducer on 8.0.0-CR4, 2026-12-28 | See *SDK 8.0.0-CR4* |
 
 ## Test plan (acceptance criteria)
 
 - **Deployment tests** (`langchain4j/deployment`): annotation → JSON `ListenTo` mapping for each strategy and filter kind; every build-time validation error.
+- **Unit tests** (`langchain4j/runtime`): the `all` merge, in any event order, and its errors (same top-level field in two events, data that is not a JSON object).
 - **ITs** (`langchain4j/integration-tests`, events published via `EventPublisher`, LLM mocked with WireMock): `one`, `any`, `all` (two events → one run, merged binding), `data` filter, `source` literal, `source` expression, `subject` filter.
   Extension attribute ITs when they are added (section 2).
 - `SchedulerTriggeredFlowsIT` and existing `event = "..."` users stay green (shorthand regression).
 
 ## Documentation
 
-`docs/modules/ROOT/pages/schedule-agentic-workflows.adoc`: new section "Advanced event triggers" with one example per strategy and filter kind; table mapping annotation members to spec `listen.to` fields; the jq-scope limitation (`.` only, no `$workflow`/`$context`/`$secret` at trigger time); the `all` binding rule; a short note that correlation, extension attributes and filters without `type` are not supported yet.
+`docs/modules/ROOT/pages/schedule-agentic-workflows.adoc`: new section "Advanced event triggers" with one example per strategy and filter kind; table mapping annotation members to spec `listen.to` fields; the jq-scope limitation (`.` only, no `$workflow`/`$context`/`$secret` at trigger time); the `all` binding rule; a short *Limitations* section listing correlation (including grouping in `all`), extension attributes and filters without `type` as not supported yet.
 
 ## Consequences
 
-- `@ScheduleOn` reaches spec parity for event triggers except correlation, extension attributes and filters without `type` (section 2), `until` (not meaningful for a schedule trigger) and URI templates in `source` (SDK 8.0.0-CR3 throws "Template not supported here yet"; fixed on SDK `main` by [sdk-java#1912](https://github.com/open-workflow-specification/sdk-java/pull/1912), not released yet).
-- Adding extension attributes later is non-breaking (new annotation and member); they depend on an SDK release.
-- Correlation is not planned: it has no meaning without an instance, and the SDK is asked to reject it ([sdk-java#1922](https://github.com/open-workflow-specification/sdk-java/issues/1922)).
+- `@ScheduleOn` reaches spec parity for event triggers except correlation, extension attributes, filters without `type` and `any` without filters (section 2), `until` (not meaningful for a schedule trigger) and URI templates in `source` (SDK 8.0.0-CR3 throws "Template not supported here yet"; fixed in 8.0.0-CR4 by [sdk-java#1912](https://github.com/open-workflow-specification/sdk-java/pull/1912)).
+- Adding extension attributes later is non-breaking (new annotation and member); they depend on the upgrade to SDK 8.0.0-CR4.
+- Correlation is not supported for now: it has no meaning without an instance. Adding it later is non-breaking.
 
 ## Open questions
 
